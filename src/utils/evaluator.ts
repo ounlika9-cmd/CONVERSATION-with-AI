@@ -352,3 +352,84 @@ export function evaluateSpokenSentence(
     repeatPromptKm,
   };
 }
+
+export interface LiveDisplayWord {
+  display: string;
+  cleanWord: string;
+  status: 'pending' | 'correct' | 'close' | 'wrong' | 'missing';
+  spoken?: string;
+}
+
+/**
+ * Maps live or final spoken text directly onto the original display words of the target sentence
+ * so words can be highlighted and corrected inline as the user reads aloud.
+ */
+export function evaluateLiveDisplayWords(
+  targetRaw: string,
+  spokenText: string,
+  isFinal: boolean
+): LiveDisplayWord[] {
+  const displayParts = targetRaw.trim().split(/\s+/).filter(Boolean);
+  if (!spokenText.trim()) {
+    return displayParts.map((display) => ({
+      display,
+      cleanWord: display.replace(/[^a-zA-Z0-9'-]/g, ''),
+      status: 'pending',
+    }));
+  }
+
+  const evalRes = evaluateSpokenSentence(spokenText, targetRaw);
+  const tokenEvals = evalRes.words;
+
+  // Map each display word to the token range it expands into
+  const mapped: LiveDisplayWord[] = [];
+  let cursor = 0;
+
+  for (const display of displayParts) {
+    const subTokens = normalizeTextToTokens(display);
+    const count = Math.max(1, subTokens.length);
+    const slice = tokenEvals.slice(cursor, cursor + count);
+    cursor += subTokens.length;
+
+    let status: LiveDisplayWord['status'] = 'missing';
+    let spoken: string | undefined;
+
+    if (slice.length > 0) {
+      if (slice.every((t) => t.status === 'correct')) {
+        status = 'correct';
+      } else if (slice.some((t) => t.status === 'wrong')) {
+        status = 'wrong';
+        spoken = slice.find((t) => t.status === 'wrong')?.spoken;
+      } else if (slice.some((t) => t.status === 'close')) {
+        status = 'close';
+        spoken = slice.find((t) => t.status === 'close')?.spoken;
+      } else if (slice.some((t) => t.status === 'correct')) {
+        status = 'close';
+      } else {
+        status = 'missing';
+      }
+    }
+
+    mapped.push({
+      display,
+      cleanWord: display.replace(/[^a-zA-Z0-9'-]/g, ''),
+      status,
+      spoken,
+    });
+  }
+
+  // While user is still speaking (not final yet), keep unread trailing words 'pending'
+  if (!isFinal) {
+    let lastMatchedIdx = -1;
+    for (let i = 0; i < mapped.length; i++) {
+      if (mapped[i].status !== 'missing') {
+        lastMatchedIdx = i;
+      }
+    }
+    for (let i = lastMatchedIdx + 1; i < mapped.length; i++) {
+      mapped[i].status = 'pending';
+    }
+  }
+
+  return mapped;
+}

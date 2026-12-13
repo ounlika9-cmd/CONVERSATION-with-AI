@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -12,19 +12,18 @@ import {
   Mic,
   MicOff,
   RotateCcw,
-  Sparkles,
   Trophy,
   Volume2,
 } from 'lucide-react';
 import { LEVEL_META } from '../data';
 import { DialogueTurn, Lesson, SpeechEvaluationResult, VoiceSettings } from '../types';
-import { evaluateSpokenSentence } from '../utils/evaluator';
+import { evaluateLiveDisplayWords, evaluateSpokenSentence } from '../utils/evaluator';
 import {
   isSpeechRecognitionSupported,
   ListeningController,
   playSoundEffect,
-  speakCorrectionSequence,
   speakText,
+  speakVoiceCoaching,
   startListening,
   stopSpeaking,
 } from '../utils/speech';
@@ -91,13 +90,21 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   const [speakingTurnId, setSpeakingTurnId] = useState<string | null>(null);
   const [isListening, setIsListening] = useState(false);
   const [interimText, setInterimText] = useState('');
+  const [lastFinalText, setLastFinalText] = useState('');
   const [micError, setMicError] = useState('');
   const [evaluation, setEvaluation] = useState<SpeechEvaluationResult | null>(null);
+  const [voicePromptBanner, setVoicePromptBanner] = useState<{
+    type: 'info' | 'success' | 'retry';
+    textKm: string;
+    score?: number;
+  } | null>(null);
   const [showTextInput, setShowTextInput] = useState(false);
   const [typedInput, setTypedInput] = useState('');
 
   const listenerRef = useRef<ListeningController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const isMountedRef = useRef(true);
+  const autoAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const levelMeta = LEVEL_META[lesson.level];
   const visibleTurns = lessonFinished
@@ -110,21 +117,46 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
       : null;
   const micSupported = isSpeechRecognitionSupported();
 
+  // Live in-place word evaluation for the active user bubble
+  const liveDisplayWords = useMemo(() => {
+    if (!activeTurn || activeTurn.speaker !== 'user') return [];
+    if (isListening) {
+      return evaluateLiveDisplayWords(activeTurn.en, interimText, false);
+    }
+    if (evaluation && lastFinalText) {
+      return evaluateLiveDisplayWords(activeTurn.en, lastFinalText, true);
+    }
+    return evaluateLiveDisplayWords(activeTurn.en, '', false);
+  }, [activeTurn, isListening, interimText, evaluation, lastFinalText]);
+
+  const clearPendingTimers = () => {
+    if (autoAdvanceTimerRef.current) {
+      clearTimeout(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
+  };
+
   // Sync if user switches to a different lesson while mounted
   useEffect(() => {
+    clearPendingTimers();
     const next = resolveInitialState(lesson.dialogue, savedStep);
     setCurrentStep(next.step);
     setLessonFinished(next.finished);
     setResumedBanner(!next.finished && next.step > getNextUserStep(lesson.dialogue, 0));
     setEvaluation(null);
     setInterimText('');
+    setLastFinalText('');
+    setVoicePromptBanner(null);
     setTypedInput('');
     setMicError('');
   }, [lesson.id]);
 
   // Cleanup on unmount
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      clearPendingTimers();
       stopSpeaking();
       listenerRef.current?.abort();
     };
@@ -140,7 +172,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
     if (aiTurnToSpeak && settings.autoSpeakAI) {
       const timer = setTimeout(() => {
-        handleSpeak(aiTurnToSpeak.en, aiTurnToSpeak.id, settings.rate);
+        if (isMountedRef.current) {
+          handleSpeak(aiTurnToSpeak.en, aiTurnToSpeak.id, settings.rate);
+        }
       }, 250);
       return () => clearTimeout(timer);
     }
@@ -164,11 +198,14 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
   };
 
   const advanceStep = () => {
+    clearPendingTimers();
     stopSpeaking();
     listenerRef.current?.abort();
     setIsListening(false);
     setEvaluation(null);
     setInterimText('');
+    setLastFinalText('');
+    setVoicePromptBanner(null);
     setTypedInput('');
     setMicError('');
     setResumedBanner(false);
@@ -185,46 +222,9 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     }
   };
 
-  const handleEvaluateUserSpeech = (spoken: string) => {
-    if (!activeTurn || activeTurn.speaker !== 'user') return;
-    onRecordSpokenTurn();
-    setResumedBanner(false);
-
-    const result = evaluateSpokenSentence(spoken, activeTurn.en, activeTurn.pronunciationTipKm);
-    setEvaluation(result);
-
-    if (result.isCorrect) {
-      playSoundEffect('success', settings.soundEffects);
-      if (settings.autoSpeakAI) {
-        speakText('Excellent! Very clear!', {
-          accent: settings.accent,
-          rate: settings.rate,
-        });
-      }
-    } else {
-      playSoundEffect('retry', settings.soundEffects);
-      if (settings.autoSpeakAI) {
-        setSpeakingTurnId('repeat-coach');
-        speakCorrectionSequence(result.repeatPromptEn, activeTurn.en, {
-          accent: settings.accent,
-          rate: settings.rate,
-          onStart: () => setIsSpeakingAI(true),
-          onEnd: () => {
-            setIsSpeakingAI(false);
-            setSpeakingTurnId(null);
-          },
-        });
-      }
-    }
-  };
-
-  const toggleMic = () => {
-    if (isListening) {
-      listenerRef.current?.stop();
-      setIsListening(false);
-      return;
-    }
-
+  const startVoiceCapture = () => {
+    if (!isMountedRef.current) return;
+    clearPendingTimers();
     stopSpeaking();
     setMicError('');
     setInterimText('');
@@ -232,18 +232,122 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
 
     listenerRef.current = startListening({
       accent: settings.accent,
-      onStart: () => setIsListening(true),
-      onInterim: (txt) => setInterimText(txt),
-      onFinal: (finalTxt) => {
-        setInterimText(finalTxt);
-        handleEvaluateUserSpeech(finalTxt);
+      onStart: () => {
+        if (isMountedRef.current) setIsListening(true);
       },
-      onError: (msgKm) => setMicError(msgKm),
-      onEnd: () => setIsListening(false),
+      onInterim: (txt) => {
+        if (isMountedRef.current) setInterimText(txt);
+      },
+      onFinal: (finalTxt) => {
+        if (isMountedRef.current) {
+          setInterimText('');
+          handleEvaluateUserSpeech(finalTxt, true);
+        }
+      },
+      onError: (msgKm) => {
+        if (isMountedRef.current) setMicError(msgKm);
+      },
+      onEnd: () => {
+        if (isMountedRef.current) setIsListening(false);
+      },
     });
   };
 
+  const handleEvaluateUserSpeech = (spoken: string, fromMic: boolean) => {
+    if (!activeTurn || activeTurn.speaker !== 'user') return;
+    clearPendingTimers();
+    onRecordSpokenTurn();
+    setResumedBanner(false);
+    setLastFinalText(spoken);
+
+    const result = evaluateSpokenSentence(spoken, activeTurn.en, activeTurn.pronunciationTipKm);
+    setEvaluation(result);
+
+    if (result.isCorrect) {
+      playSoundEffect('success', settings.soundEffects);
+      setVoicePromptBanner({
+        type: 'success',
+        score: result.score,
+        textKm: 'ល្អណាស់! អ្នកនិយាយបានត្រឹមត្រូវ និងច្បាស់ល្អ! កំពុងបន្តទៅជុំបន្ទាប់...',
+      });
+
+      const scheduleAdvance = () => {
+        autoAdvanceTimerRef.current = setTimeout(() => {
+          if (isMountedRef.current) advanceStep();
+        }, 700);
+      };
+
+      if (settings.autoSpeakAI) {
+        setSpeakingTurnId('coach-praise');
+        speakVoiceCoaching({
+          isCorrect: true,
+          focusWords: [],
+          targetSentenceEn: activeTurn.en,
+          accent: settings.accent,
+          rate: settings.rate,
+          onStart: () => setIsSpeakingAI(true),
+          onEnd: () => {
+            if (!isMountedRef.current) return;
+            setIsSpeakingAI(false);
+            setSpeakingTurnId(null);
+            scheduleAdvance();
+          },
+        });
+      } else {
+        scheduleAdvance();
+      }
+    } else {
+      playSoundEffect('retry', settings.soundEffects);
+      const focusWords = result.words
+        .filter((w) => w.status === 'wrong' || w.status === 'close' || w.status === 'missing')
+        .map((w) => w.expected);
+      const topTwo = focusWords.slice(0, 2).map((w) => `"${w}"`).join(', ');
+
+      setVoicePromptBanner({
+        type: 'retry',
+        score: result.score,
+        textKm: topTwo
+          ? `ប្រយ័ត្នពាក្យ ${topTwo} — តោះសាកល្បងនិយាយម្តងទៀតទៅមើល!`
+          : 'ជិតត្រូវហើយ! តោះសាកល្បងនិយាយម្តងទៀតទៅមើល!',
+      });
+
+      if (settings.autoSpeakAI) {
+        setSpeakingTurnId('coach-retry');
+        speakVoiceCoaching({
+          isCorrect: false,
+          focusWords,
+          targetSentenceEn: activeTurn.en,
+          accent: settings.accent,
+          rate: settings.rate,
+          onStart: () => setIsSpeakingAI(true),
+          onEnd: () => {
+            if (!isMountedRef.current) return;
+            setIsSpeakingAI(false);
+            setSpeakingTurnId(null);
+            // Automatically reopen mic right after AI says "តោះសាកល្បងនិយាយម្តងទៀតទៅមើល!"
+            if (fromMic && micSupported) {
+              autoAdvanceTimerRef.current = setTimeout(() => {
+                if (isMountedRef.current) startVoiceCapture();
+              }, 350);
+            }
+          },
+        });
+      }
+    }
+  };
+
+  const toggleMic = () => {
+    clearPendingTimers();
+    if (isListening) {
+      listenerRef.current?.stop();
+      setIsListening(false);
+      return;
+    }
+    startVoiceCapture();
+  };
+
   const handleRestartDialogue = () => {
+    clearPendingTimers();
     stopSpeaking();
     listenerRef.current?.abort();
     const startStep = Math.min(firstUserStep, lesson.dialogue.length - 1);
@@ -252,6 +356,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
     setResumedBanner(false);
     setEvaluation(null);
     setInterimText('');
+    setLastFinalText('');
+    setVoicePromptBanner(null);
     setTypedInput('');
     setMicError('');
     onStepChange(lesson.id, startStep);
@@ -269,6 +375,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
         <div className="flex items-center gap-3">
           <button
             onClick={() => {
+              clearPendingTimers();
               stopSpeaking();
               onBack();
             }}
@@ -439,6 +546,8 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
             {visibleTurns.map((turn, idx) => {
               const isAI = turn.speaker === 'ai';
               const isCurrent = idx === currentStep && !lessonFinished;
+              const hasLiveCheck = isCurrent && !isAI && (isListening || Boolean(evaluation));
+
               return (
                 <div
                   key={turn.id}
@@ -496,15 +605,58 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                       </div>
                     </div>
 
-                    <p
-                      className={`font-en text-base sm:text-[17px] font-semibold leading-relaxed ${
-                        !isAI && !isCurrent
-                          ? 'text-white'
-                          : 'text-slate-900 dark:text-white'
-                      }`}
-                    >
-                      {turn.en}
-                    </p>
+                    {/* English Text — Real-time inline correction right on the sentence! */}
+                    {hasLiveCheck ? (
+                      <div className="font-en text-base sm:text-[18px] font-semibold leading-loose flex flex-wrap items-baseline gap-x-1.5 gap-y-1">
+                        {liveDisplayWords.map((w, wi) => {
+                          const styleByStatus =
+                            w.status === 'correct'
+                              ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-100/80 dark:bg-emerald-900/40 px-1.5 rounded-md'
+                              : w.status === 'close'
+                                ? 'text-amber-800 dark:text-amber-200 bg-amber-100 dark:bg-amber-900/50 px-1.5 rounded-md underline decoration-wavy decoration-amber-500'
+                                : w.status === 'wrong' || w.status === 'missing'
+                                  ? 'text-rose-700 dark:text-rose-300 bg-rose-100 dark:bg-rose-900/50 px-1.5 rounded-md underline decoration-wavy decoration-rose-500'
+                                  : 'text-slate-800 dark:text-slate-200 px-0.5';
+
+                          return (
+                            <button
+                              key={wi}
+                              type="button"
+                              onClick={() => handleSpeak(w.cleanWord || w.display, `word-${wi}`, 0.78)}
+                              className={`inline-flex items-baseline gap-1 transition-colors cursor-pointer hover:opacity-80 ${styleByStatus}`}
+                              title={
+                                w.status === 'wrong' && w.spoken
+                                  ? `អ្នកអានថា "${w.spoken}" — ចុចដើម្បីស្តាប់ពាក្យត្រឹមត្រូវ`
+                                  : 'ចុចដើម្បីស្តាប់សំឡេងពាក្យនេះ'
+                              }
+                            >
+                              <span>{w.display}</span>
+                              {w.status === 'wrong' && w.spoken && (
+                                <span className="text-[11px] font-medium text-rose-500 dark:text-rose-300 no-underline">
+                                  ({w.spoken}?)
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p
+                        className={`font-en text-base sm:text-[17px] font-semibold leading-relaxed ${
+                          !isAI && !isCurrent
+                            ? 'text-white'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {turn.en}
+                      </p>
+                    )}
+
+                    {hasLiveCheck && !isListening && evaluation?.needsRepeat && (
+                      <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        👆 ចុចលើពាក្យពណ៌ក្រហម ឬលឿងណាមួយ ដើម្បីស្តាប់ការអានពាក្យនោះភ្លាមៗ
+                      </p>
+                    )}
 
                     {turn.ipa && (isCurrent || isAI) && (
                       <p
@@ -542,25 +694,36 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
             <div ref={chatEndRef} />
           </div>
 
-          {/* Direct Voice Speaking Console (No intermediate "វេនខ្ញុំឆ្លើយ" click needed!) */}
+          {/* Clean Voice-First Speaking Console (No bulky evaluation card!) */}
           {!lessonFinished && activeTurn && (
             <div className="rounded-3xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-5 shadow-md space-y-4">
-              {/* Quick Voice Helper Row */}
+              {/* Top Quick Voice Controls */}
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-700/80">
-                <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-200">
+                <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold">
                   {isSpeakingAI ? (
                     <>
                       <AudioWave active size="sm" />
                       <span className="text-indigo-600 dark:text-indigo-400">
-                        {lesson.aiPersonaName} កំពុងនិយាយ... ស្តាប់រួចចុចមីក្រូហ្វូនឆ្លើយភ្លាម!
+                        {speakingTurnId === 'coach-retry'
+                          ? 'AI កំពុងណែនាំកែតម្រូវជាសំឡេង... ស្តាប់រួចនិយាយម្តងទៀត!'
+                          : speakingTurnId === 'coach-praise'
+                            ? 'AI កំពុងសរសើរអ្នក!'
+                            : `${lesson.aiPersonaName} កំពុងនិយាយ...`}
                       </span>
                     </>
-                  ) : evaluation?.needsRepeat ? (
+                  ) : voicePromptBanner?.type === 'success' ? (
+                    <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300">
+                      <CheckCircle2 className="h-4 w-4" />
+                      {voicePromptBanner.textKm} ({voicePromptBanner.score}%)
+                    </span>
+                  ) : voicePromptBanner?.type === 'retry' ? (
                     <span className="text-amber-700 dark:text-amber-300">
-                      🔄 សូមស្តាប់ AI កែតម្រូវ ហើយចុចមីក្រូហ្វូននិយាយតាមម្តងទៀត!
+                      🗣️ {voicePromptBanner.textKm}
                     </span>
                   ) : (
-                    <span>🎙️ វេនរបស់អ្នកឆ្លើយ — ចុចមីក្រូហ្វូននិយាយជាសំឡេងតែម្តង</span>
+                    <span className="text-slate-700 dark:text-slate-200">
+                      🎙️ វេនរបស់អ្នកឆ្លើយ — ចុចមីក្រូហ្វូននិយាយជាសំឡេងតែម្តង
+                    </span>
                   )}
                 </div>
 
@@ -598,9 +761,11 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                     className={`relative z-10 flex h-18 w-18 items-center justify-center rounded-full text-white shadow-lg transition-transform active:scale-95 cursor-pointer ${
                       isListening
                         ? 'bg-rose-500 hover:bg-rose-600 shadow-rose-500/35'
-                        : evaluation?.needsRepeat
-                          ? 'bg-gradient-to-br from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 shadow-amber-500/35'
-                          : 'bg-gradient-to-br from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-indigo-500/30'
+                        : voicePromptBanner?.type === 'success'
+                          ? 'bg-emerald-500 hover:bg-emerald-600 shadow-emerald-500/35'
+                          : voicePromptBanner?.type === 'retry'
+                            ? 'bg-gradient-to-br from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 shadow-amber-500/35'
+                            : 'bg-gradient-to-br from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-indigo-500/30'
                     }`}
                     aria-label={isListening ? 'បញ្ឈប់ការស្តាប់' : 'ចុចនិយាយឆ្លើយតប'}
                   >
@@ -617,17 +782,21 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                           "{interimText}"
                         </span>
                       ) : (
-                        'AI កំពុងស្តាប់សំឡេងរបស់អ្នក... និយាយឥឡូវនេះ!'
+                        'AI កំពុងស្តាប់... អានប្រយោគខាងលើភ្លាម ពាក្យត្រូវ-ខុសនឹងលោតពណ៌ភ្លាមៗ!'
                       )}
                     </span>
-                  ) : interimText && !evaluation ? (
-                    <span className="font-en text-slate-600 dark:text-slate-300">
-                      "{interimText}"
-                    </span>
+                  ) : voicePromptBanner?.type === 'success' ? (
+                    <button
+                      onClick={advanceStep}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 transition cursor-pointer"
+                    >
+                      បន្តជុំបន្ទាប់ឥឡូវ
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
                   ) : (
                     <span className="text-xs text-slate-500 dark:text-slate-400">
                       {micSupported
-                        ? 'ចុចមីក្រូហ្វូនហើយអានប្រយោគពណ៌ស្វាយខាងលើ — AI នឹងពិនិត្យថាត្រូវ ឬខុសភ្លាមៗ'
+                        ? 'ពាក្យត្រូវលោតពណ៌បៃតង · ពាក្យខុសលោតពណ៌ក្រហមភ្លាមៗពេលអាន ហើយ AI នឹងប្រាប់ជាសំឡេងឱ្យនិយាយម្តងទៀត'
                         : 'កម្មវិធីរុករកមិនគាំទ្រមីក្រូហ្វូនទេ — សូមប្រើ Chrome/Edge ឬវាយសាកល្បង'}
                     </span>
                   )}
@@ -641,101 +810,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                 )}
               </div>
 
-              {/* AI Evaluation Result Box */}
-              {evaluation && (
-                <div
-                  className={`rounded-2xl border p-4 space-y-3 ${
-                    evaluation.isCorrect
-                      ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50/80 dark:bg-emerald-950/40'
-                      : 'border-amber-300 dark:border-amber-700 bg-amber-50/80 dark:bg-amber-950/40'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      {evaluation.isCorrect ? (
-                        <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
-                      ) : (
-                        <Sparkles className="h-5 w-5 text-amber-600 dark:text-amber-400" />
-                      )}
-                      <span
-                        className={`font-bold text-sm ${
-                          evaluation.isCorrect
-                            ? 'text-emerald-800 dark:text-emerald-300'
-                            : 'text-amber-900 dark:text-amber-200'
-                        }`}
-                      >
-                        {evaluation.verdictTitleKm}
-                      </span>
-                    </div>
-                    <span
-                      className={`rounded-full px-3 py-0.5 text-xs font-bold font-en ${
-                        evaluation.isCorrect
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-amber-500 text-white'
-                      }`}
-                    >
-                      ភាពត្រឹមត្រូវ {evaluation.score}%
-                    </span>
-                  </div>
-
-                  {/* Word-by-word visual check */}
-                  <div className="flex flex-wrap gap-1.5">
-                    {evaluation.words.map((w, i) => (
-                      <span
-                        key={i}
-                        className={`rounded-lg px-2 py-0.5 text-xs font-en font-semibold ${
-                          w.status === 'correct'
-                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200'
-                            : w.status === 'close'
-                              ? 'bg-amber-200 text-amber-900 dark:bg-amber-800/70 dark:text-amber-100'
-                              : 'bg-rose-100 text-rose-800 dark:bg-rose-900/60 dark:text-rose-200 line-through decoration-rose-400'
-                        }`}
-                        title={
-                          w.spoken && w.status !== 'correct'
-                            ? `អ្នកនិយាយ៖ ${w.spoken}`
-                            : undefined
-                        }
-                      >
-                        {w.expected}
-                      </span>
-                    ))}
-                  </div>
-
-                  <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200">
-                    {evaluation.feedbackKm}
-                  </p>
-
-                  <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-                    {evaluation.needsRepeat && (
-                      <button
-                        onClick={() =>
-                          speakCorrectionSequence(evaluation.repeatPromptEn, activeTurn.en, {
-                            accent: settings.accent,
-                            rate: settings.rate,
-                          })
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-600 transition cursor-pointer"
-                      >
-                        <Volume2 className="h-3.5 w-3.5" />
-                        ស្តាប់ AI កែតម្រូវយឺតៗ
-                      </button>
-                    )}
-                    <button
-                      onClick={advanceStep}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition cursor-pointer ${
-                        evaluation.isCorrect
-                          ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-sm'
-                          : 'border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-                      }`}
-                    >
-                      {evaluation.isCorrect ? 'បន្តជុំបន្ទាប់' : 'រំលងទៅជុំបន្ទាប់'}
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Optional text fallback for devices without mic */}
+              {/* Quiet Footer Links */}
               <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-700/70">
                 <button
                   onClick={() => setShowTextInput((v) => !v)}
@@ -744,14 +819,12 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   <Keyboard className="h-3.5 w-3.5" />
                   {showTextInput ? 'លាក់ប្រអប់វាយសាកល្បង' : 'វាយសាកល្បង (បើគ្មានមីក្រូហ្វូន)'}
                 </button>
-                {!evaluation && (
-                  <button
-                    onClick={advanceStep}
-                    className="text-xs font-medium text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                  >
-                    រំលងជុំនេះ →
-                  </button>
-                )}
+                <button
+                  onClick={advanceStep}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  រំលងជុំនេះ →
+                </button>
               </div>
 
               {showTextInput && (
@@ -759,7 +832,7 @@ export const LessonPlayer: React.FC<LessonPlayerProps> = ({
                   onSubmit={(e) => {
                     e.preventDefault();
                     if (typedInput.trim()) {
-                      handleEvaluateUserSpeech(typedInput.trim());
+                      handleEvaluateUserSpeech(typedInput.trim(), false);
                     }
                   }}
                   className="flex gap-2"

@@ -59,6 +59,22 @@ function pickBestEnglishVoice(accent: 'en-US' | 'en-GB'): SpeechSynthesisVoice |
   return anyEn || null;
 }
 
+function pickBestKhmerVoice(): SpeechSynthesisVoice | null {
+  const voices =
+    cachedVoices.length > 0
+      ? cachedVoices
+      : typeof window !== 'undefined' && 'speechSynthesis' in window
+        ? window.speechSynthesis.getVoices()
+        : [];
+
+  if (!voices.length) return null;
+  return (
+    voices.find((v) => v.lang.toLowerCase().startsWith('km')) ||
+    voices.find((v) => v.name.toLowerCase().includes('khmer')) ||
+    null
+  );
+}
+
 export function stopSpeaking(): void {
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     window.speechSynthesis.cancel();
@@ -129,6 +145,151 @@ export function speakCorrectionSequence(
   u2.onerror = () => options.onEnd?.();
 
   window.speechSynthesis.speak(u1);
+}
+
+export interface VoiceCoachingOptions {
+  isCorrect: boolean;
+  focusWords: string[];
+  targetSentenceEn: string;
+  accent?: 'en-US' | 'en-GB';
+  rate?: number;
+  onStart?: () => void;
+  onEnd?: () => void;
+}
+
+/**
+ * Speaks natural AI voice coaching (using Khmer voice when installed in browser,
+ * paired with crisp English pronunciation, or warm English fallback) and triggers onEnd cleanly.
+ */
+export function speakVoiceCoaching(opts: VoiceCoachingOptions): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    opts.onEnd?.();
+    return;
+  }
+
+  window.speechSynthesis.cancel();
+  const accent = opts.accent || 'en-US';
+  const enVoice = pickBestEnglishVoice(accent);
+  const kmVoice = pickBestKhmerVoice();
+  const baseRate = opts.rate ?? 0.95;
+
+  const queue: SpeechSynthesisUtterance[] = [];
+
+  if (opts.isCorrect) {
+    if (kmVoice) {
+      const uKm = new SpeechSynthesisUtterance('ល្អណាស់! អ្នកនិយាយបានត្រឹមត្រូវ និងច្បាស់ល្អ!');
+      uKm.lang = 'km-KH';
+      uKm.voice = kmVoice;
+      uKm.rate = 1.0;
+      queue.push(uKm);
+    } else {
+      const uEn = new SpeechSynthesisUtterance('Awesome job! You said that clearly!');
+      uEn.lang = accent;
+      if (enVoice) uEn.voice = enVoice;
+      uEn.rate = baseRate;
+      queue.push(uEn);
+    }
+  } else {
+    const focusSample = opts.focusWords.slice(0, 2);
+
+    if (kmVoice) {
+      const uKm1 = new SpeechSynthesisUtterance(
+        focusSample.length > 0
+          ? 'មិនអីទេ! ស្តាប់ពាក្យដែលត្រូវកែ ហើយស្តាប់គំរូម្តងទៀត៖'
+          : 'ជិតត្រូវហើយ! ស្តាប់គំរូម្តងទៀត៖'
+      );
+      uKm1.lang = 'km-KH';
+      uKm1.voice = kmVoice;
+      uKm1.rate = 1.0;
+      queue.push(uKm1);
+
+      if (focusSample.length > 0) {
+        const uFocus = new SpeechSynthesisUtterance(focusSample.join(', '));
+        uFocus.lang = accent;
+        if (enVoice) uFocus.voice = enVoice;
+        uFocus.rate = 0.78;
+        queue.push(uFocus);
+      }
+
+      const uTarget = new SpeechSynthesisUtterance(opts.targetSentenceEn);
+      uTarget.lang = accent;
+      if (enVoice) uTarget.voice = enVoice;
+      uTarget.rate = Math.max(0.78, baseRate * 0.85);
+      queue.push(uTarget);
+
+      const uKmRetry = new SpeechSynthesisUtterance('តោះសាកល្បងនិយាយម្តងទៀតទៅមើល!');
+      uKmRetry.lang = 'km-KH';
+      uKmRetry.voice = kmVoice;
+      uKmRetry.rate = 1.0;
+      queue.push(uKmRetry);
+    } else {
+      const introText =
+        focusSample.length > 0
+          ? `Nice try! Watch the word ${focusSample.join(' and ')}. Listen carefully:`
+          : 'Almost there! Listen carefully:';
+      const uIntro = new SpeechSynthesisUtterance(introText);
+      uIntro.lang = accent;
+      if (enVoice) uIntro.voice = enVoice;
+      uIntro.rate = Math.min(baseRate, 0.98);
+      queue.push(uIntro);
+
+      const uTarget = new SpeechSynthesisUtterance(opts.targetSentenceEn);
+      uTarget.lang = accent;
+      if (enVoice) uTarget.voice = enVoice;
+      uTarget.rate = Math.max(0.78, baseRate * 0.85);
+      queue.push(uTarget);
+
+      const uRetry = new SpeechSynthesisUtterance("Let's try saying it one more time!");
+      uRetry.lang = accent;
+      if (enVoice) uRetry.voice = enVoice;
+      uRetry.rate = Math.min(baseRate, 0.98);
+      queue.push(uRetry);
+    }
+  }
+
+  if (queue.length === 0) {
+    opts.onEnd?.();
+    return;
+  }
+
+  let finished = false;
+  const finishOnce = () => {
+    if (!finished) {
+      finished = true;
+      opts.onEnd?.();
+    }
+  };
+
+  let idx = 0;
+  const playNext = () => {
+    if (idx >= queue.length) {
+      finishOnce();
+      return;
+    }
+    const u = queue[idx];
+    if (idx === 0) {
+      u.onstart = () => opts.onStart?.();
+    }
+    u.onend = () => {
+      idx += 1;
+      if (idx < queue.length) {
+        setTimeout(playNext, 180);
+      } else {
+        finishOnce();
+      }
+    };
+    u.onerror = (e) => {
+      if (e.error === 'interrupted' || e.error === 'canceled') {
+        finishOnce();
+      } else {
+        idx += 1;
+        playNext();
+      }
+    };
+    window.speechSynthesis.speak(u);
+  };
+
+  playNext();
 }
 
 // Speech-to-Text (SpeechRecognition)
