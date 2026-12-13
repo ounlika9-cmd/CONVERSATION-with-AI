@@ -1,4 +1,4 @@
-// Web Speech API (TTS + STT) & Web Audio Sound Effects
+// Web Speech API (TTS + STT), Bilingual Khmer/English Voice Coach & Web Audio SFX
 
 export interface SpeakOptions {
   accent?: 'en-US' | 'en-GB';
@@ -9,6 +9,9 @@ export interface SpeakOptions {
 }
 
 let cachedVoices: SpeechSynthesisVoice[] = [];
+let currentAudio: HTMLAudioElement | null = null;
+let playbackSessionId = 0;
+const khmerAudioCache = new Map<string, string>();
 
 export function initVoices(): Promise<SpeechSynthesisVoice[]> {
   return new Promise((resolve) => {
@@ -34,11 +37,12 @@ export function initVoices(): Promise<SpeechSynthesisVoice[]> {
 }
 
 function pickBestEnglishVoice(accent: 'en-US' | 'en-GB'): SpeechSynthesisVoice | null {
-  const voices = cachedVoices.length > 0
-    ? cachedVoices
-    : typeof window !== 'undefined' && 'speechSynthesis' in window
-      ? window.speechSynthesis.getVoices()
-      : [];
+  const voices =
+    cachedVoices.length > 0
+      ? cachedVoices
+      : typeof window !== 'undefined' && 'speechSynthesis' in window
+        ? window.speechSynthesis.getVoices()
+        : [];
 
   if (!voices.length) return null;
 
@@ -76,8 +80,122 @@ function pickBestKhmerVoice(): SpeechSynthesisVoice | null {
 }
 
 export function stopSpeaking(): void {
+  playbackSessionId += 1;
+  if (currentAudio) {
+    try {
+      currentAudio.pause();
+      currentAudio.currentTime = 0;
+    } catch {
+      // ignore
+    }
+    currentAudio = null;
+  }
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     window.speechSynthesis.cancel();
+  }
+}
+
+function pauseMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function playEnglishUtterance(
+  text: string,
+  accent: 'en-US' | 'en-GB',
+  rate: number,
+  sessionId: number
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (
+      sessionId !== playbackSessionId ||
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window)
+    ) {
+      resolve();
+      return;
+    }
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = accent;
+    utterance.rate = rate;
+    utterance.pitch = 1.0;
+
+    const voice = pickBestEnglishVoice(accent);
+    if (voice) utterance.voice = voice;
+
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        resolve();
+      }
+    };
+
+    utterance.onend = finish;
+    utterance.onerror = finish;
+    window.speechSynthesis.speak(utterance);
+  });
+}
+
+async function fetchKhmerAudioUrl(text: string): Promise<string | null> {
+  const cached = khmerAudioCache.get(text);
+  if (cached) return cached;
+
+  try {
+    const res = await fetch(`/api/tts?lang=km&q=${encodeURIComponent(text)}`);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (!blob || blob.size < 100) return null;
+    const objectUrl = URL.createObjectURL(blob);
+    khmerAudioCache.set(text, objectUrl);
+    return objectUrl;
+  } catch {
+    return null;
+  }
+}
+
+async function playKhmerUtterance(text: string, sessionId: number): Promise<void> {
+  if (sessionId !== playbackSessionId || typeof window === 'undefined') return;
+
+  // Primary: real Khmer MP3 audio from /api/tts (works on all browsers even without OS Khmer TTS)
+  const audioUrl = await fetchKhmerAudioUrl(text);
+  if (sessionId !== playbackSessionId) return;
+
+  if (audioUrl) {
+    await new Promise<void>((resolve) => {
+      const audio = new Audio(audioUrl);
+      currentAudio = audio;
+      let done = false;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          if (currentAudio === audio) currentAudio = null;
+          resolve();
+        }
+      };
+      audio.onended = finish;
+      audio.onerror = finish;
+      audio.play().catch(finish);
+    });
+    return;
+  }
+
+  // Fallback: native OS Khmer SpeechSynthesis voice if installed
+  const kmVoice = pickBestKhmerVoice();
+  if (kmVoice && 'speechSynthesis' in window) {
+    await new Promise<void>((resolve) => {
+      if (sessionId !== playbackSessionId) {
+        resolve();
+        return;
+      }
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = 'km-KH';
+      u.voice = kmVoice;
+      u.rate = 1.0;
+      u.onend = () => resolve();
+      u.onerror = () => resolve();
+      window.speechSynthesis.speak(u);
+    });
   }
 }
 
@@ -87,7 +205,8 @@ export function speakText(text: string, options: SpeakOptions = {}): void {
     return;
   }
 
-  window.speechSynthesis.cancel();
+  stopSpeaking();
+  const sessionId = playbackSessionId;
   const utterance = new SpeechSynthesisUtterance(text);
   const accent = options.accent || 'en-US';
   utterance.lang = accent;
@@ -99,13 +218,17 @@ export function speakText(text: string, options: SpeakOptions = {}): void {
     utterance.voice = voice;
   }
 
-  utterance.onstart = () => options.onStart?.();
-  utterance.onend = () => options.onEnd?.();
+  utterance.onstart = () => {
+    if (sessionId === playbackSessionId) options.onStart?.();
+  };
+  utterance.onend = () => {
+    if (sessionId === playbackSessionId) options.onEnd?.();
+  };
   utterance.onerror = (e) => {
     if (e.error !== 'interrupted' && e.error !== 'canceled') {
       options.onError?.(e.error);
     }
-    options.onEnd?.();
+    if (sessionId === playbackSessionId) options.onEnd?.();
   };
 
   window.speechSynthesis.speak(utterance);
@@ -119,32 +242,19 @@ export function speakCorrectionSequence(
   targetSentenceEn: string,
   options: SpeakOptions = {}
 ): void {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-
-  window.speechSynthesis.cancel();
+  stopSpeaking();
+  const sessionId = playbackSessionId;
   const accent = options.accent || 'en-US';
-  const voice = pickBestEnglishVoice(accent);
+  const baseRate = options.rate ?? 0.95;
 
-  const u1 = new SpeechSynthesisUtterance(introEn);
-  u1.lang = accent;
-  u1.rate = Math.min(options.rate ?? 1.0, 1.0);
-  if (voice) u1.voice = voice;
-
-  const u2 = new SpeechSynthesisUtterance(targetSentenceEn);
-  u2.lang = accent;
-  u2.rate = Math.max(0.78, (options.rate ?? 1.0) * 0.85);
-  if (voice) u2.voice = voice;
-
-  u1.onstart = () => options.onStart?.();
-  u1.onend = () => {
-    setTimeout(() => {
-      window.speechSynthesis.speak(u2);
-    }, 280);
-  };
-  u2.onend = () => options.onEnd?.();
-  u2.onerror = () => options.onEnd?.();
-
-  window.speechSynthesis.speak(u1);
+  (async () => {
+    options.onStart?.();
+    await playEnglishUtterance(introEn, accent, Math.min(baseRate, 1.0), sessionId);
+    if (sessionId !== playbackSessionId) return;
+    await pauseMs(220);
+    await playEnglishUtterance(targetSentenceEn, accent, Math.max(0.78, baseRate * 0.85), sessionId);
+    if (sessionId === playbackSessionId) options.onEnd?.();
+  })();
 }
 
 export interface VoiceCoachingOptions {
@@ -158,138 +268,91 @@ export interface VoiceCoachingOptions {
 }
 
 /**
- * Speaks natural AI voice coaching (using Khmer voice when installed in browser,
- * paired with crisp English pronunciation, or warm English fallback) and triggers onEnd cleanly.
+ * Speaks bilingual Khmer + English AI voice coaching:
+ * - Always gives warm Khmer guidance (via /api/tts MP3 or OS Khmer voice)
+ * - Paired with clear English pronunciation & English encouragement
  */
 export function speakVoiceCoaching(opts: VoiceCoachingOptions): void {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    opts.onEnd?.();
-    return;
-  }
-
-  window.speechSynthesis.cancel();
+  stopSpeaking();
+  const sessionId = playbackSessionId;
   const accent = opts.accent || 'en-US';
-  const enVoice = pickBestEnglishVoice(accent);
-  const kmVoice = pickBestKhmerVoice();
   const baseRate = opts.rate ?? 0.95;
 
-  const queue: SpeechSynthesisUtterance[] = [];
+  (async () => {
+    opts.onStart?.();
 
-  if (opts.isCorrect) {
-    if (kmVoice) {
-      const uKm = new SpeechSynthesisUtterance('ល្អណាស់! អ្នកនិយាយបានត្រឹមត្រូវ និងច្បាស់ល្អ!');
-      uKm.lang = 'km-KH';
-      uKm.voice = kmVoice;
-      uKm.rate = 1.0;
-      queue.push(uKm);
+    if (opts.isCorrect) {
+      await playKhmerUtterance('ល្អណាស់! អ្នកនិយាយបានត្រឹមត្រូវ និងច្បាស់ល្អ!', sessionId);
+      if (sessionId !== playbackSessionId) return;
+      await pauseMs(160);
+      await playEnglishUtterance('Great job! Very clear and natural!', accent, baseRate, sessionId);
     } else {
-      const uEn = new SpeechSynthesisUtterance('Awesome job! You said that clearly!');
-      uEn.lang = accent;
-      if (enVoice) uEn.voice = enVoice;
-      uEn.rate = baseRate;
-      queue.push(uEn);
-    }
-  } else {
-    const focusSample = opts.focusWords.slice(0, 2);
+      const focusSample = opts.focusWords.slice(0, 2);
 
-    if (kmVoice) {
-      const uKm1 = new SpeechSynthesisUtterance(
+      // 1. Khmer gentle correction intro
+      const kmIntro =
         focusSample.length > 0
-          ? 'មិនអីទេ! ស្តាប់ពាក្យដែលត្រូវកែ ហើយស្តាប់គំរូម្តងទៀត៖'
-          : 'ជិតត្រូវហើយ! ស្តាប់គំរូម្តងទៀត៖'
-      );
-      uKm1.lang = 'km-KH';
-      uKm1.voice = kmVoice;
-      uKm1.rate = 1.0;
-      queue.push(uKm1);
+          ? 'មិនអីទេ! សូមប្រយ័ត្នការបញ្ចេញសំឡេងពាក្យនេះ៖'
+          : 'ជិតត្រូវហើយ! សូមស្តាប់គំរូម្តងទៀត៖';
+      await playKhmerUtterance(kmIntro, sessionId);
+      if (sessionId !== playbackSessionId) return;
+      await pauseMs(140);
 
+      // 2. English tricky words slowly (if any)
       if (focusSample.length > 0) {
-        const uFocus = new SpeechSynthesisUtterance(focusSample.join(', '));
-        uFocus.lang = accent;
-        if (enVoice) uFocus.voice = enVoice;
-        uFocus.rate = 0.78;
-        queue.push(uFocus);
+        await playEnglishUtterance(focusSample.join(', '), accent, 0.78, sessionId);
+        if (sessionId !== playbackSessionId) return;
+        await pauseMs(200);
       }
 
-      const uTarget = new SpeechSynthesisUtterance(opts.targetSentenceEn);
-      uTarget.lang = accent;
-      if (enVoice) uTarget.voice = enVoice;
-      uTarget.rate = Math.max(0.78, baseRate * 0.85);
-      queue.push(uTarget);
+      // 3. English clear model sentence slowly
+      await playEnglishUtterance('Listen carefully:', accent, Math.min(baseRate, 0.96), sessionId);
+      if (sessionId !== playbackSessionId) return;
+      await pauseMs(120);
+      await playEnglishUtterance(
+        opts.targetSentenceEn,
+        accent,
+        Math.max(0.78, baseRate * 0.85),
+        sessionId
+      );
+      if (sessionId !== playbackSessionId) return;
+      await pauseMs(220);
 
-      const uKmRetry = new SpeechSynthesisUtterance('តោះសាកល្បងនិយាយម្តងទៀតទៅមើល!');
-      uKmRetry.lang = 'km-KH';
-      uKmRetry.voice = kmVoice;
-      uKmRetry.rate = 1.0;
-      queue.push(uKmRetry);
-    } else {
-      const introText =
-        focusSample.length > 0
-          ? `Nice try! Watch the word ${focusSample.join(' and ')}. Listen carefully:`
-          : 'Almost there! Listen carefully:';
-      const uIntro = new SpeechSynthesisUtterance(introText);
-      uIntro.lang = accent;
-      if (enVoice) uIntro.voice = enVoice;
-      uIntro.rate = Math.min(baseRate, 0.98);
-      queue.push(uIntro);
-
-      const uTarget = new SpeechSynthesisUtterance(opts.targetSentenceEn);
-      uTarget.lang = accent;
-      if (enVoice) uTarget.voice = enVoice;
-      uTarget.rate = Math.max(0.78, baseRate * 0.85);
-      queue.push(uTarget);
-
-      const uRetry = new SpeechSynthesisUtterance("Let's try saying it one more time!");
-      uRetry.lang = accent;
-      if (enVoice) uRetry.voice = enVoice;
-      uRetry.rate = Math.min(baseRate, 0.98);
-      queue.push(uRetry);
+      // 4. Bilingual retry invitation (Khmer + English)
+      await playKhmerUtterance('តោះសាកល្បងនិយាយម្តងទៀតទៅមើល!', sessionId);
+      if (sessionId !== playbackSessionId) return;
+      await pauseMs(140);
+      await playEnglishUtterance(
+        "Let's try saying it one more time!",
+        accent,
+        Math.min(baseRate, 0.98),
+        sessionId
+      );
     }
-  }
 
-  if (queue.length === 0) {
-    opts.onEnd?.();
-    return;
-  }
-
-  let finished = false;
-  const finishOnce = () => {
-    if (!finished) {
-      finished = true;
+    if (sessionId === playbackSessionId) {
       opts.onEnd?.();
     }
-  };
+  })();
+}
 
-  let idx = 0;
-  const playNext = () => {
-    if (idx >= queue.length) {
-      finishOnce();
-      return;
-    }
-    const u = queue[idx];
-    if (idx === 0) {
-      u.onstart = () => opts.onStart?.();
-    }
-    u.onend = () => {
-      idx += 1;
-      if (idx < queue.length) {
-        setTimeout(playNext, 180);
-      } else {
-        finishOnce();
-      }
-    };
-    u.onerror = (e) => {
-      if (e.error === 'interrupted' || e.error === 'canceled') {
-        finishOnce();
-      } else {
-        idx += 1;
-        playNext();
-      }
-    };
-    window.speechSynthesis.speak(u);
-  };
-
-  playNext();
+/**
+ * Plays a short bilingual sample in Settings so user can test both Khmer & English voices
+ */
+export function speakBilingualSample(accent: 'en-US' | 'en-GB', rate: number): void {
+  stopSpeaking();
+  const sessionId = playbackSessionId;
+  (async () => {
+    await playKhmerUtterance('សួស្តី! ខ្ញុំជាគ្រូបង្វឹកសន្ទនា AI របស់អ្នក។ តោះហ្វឹកហាត់និយាយជាមួយគ្នា!', sessionId);
+    if (sessionId !== playbackSessionId) return;
+    await pauseMs(180);
+    await playEnglishUtterance(
+      "Hello! I am your AI English speaking coach. Let's practice together!",
+      accent,
+      rate,
+      sessionId
+    );
+  })();
 }
 
 // Speech-to-Text (SpeechRecognition)
@@ -452,7 +515,9 @@ export function startListening(callbacks: ListeningCallbacks): ListeningControll
 // Lightweight Web Audio feedback chimes
 export function playSoundEffect(type: 'start' | 'success' | 'retry' | 'complete', enabled = true): void {
   if (!enabled || typeof window === 'undefined') return;
-  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) return;
 
   try {

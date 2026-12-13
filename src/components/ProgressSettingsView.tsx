@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { ALL_LESSONS, ALL_TEST_SENTENCES, LEVEL_META } from '../data';
 import { DifficultyLevel, UserProgress, VoiceSettings } from '../types';
-import { speakText } from '../utils/speech';
+import { speakBilingualSample } from '../utils/speech';
 
 interface ProgressSettingsViewProps {
   progress: UserProgress;
@@ -172,16 +172,11 @@ export const ProgressSettingsView: React.FC<ProgressSettingsViewProps> = ({
               </button>
             ))}
             <button
-              onClick={() =>
-                speakText('Hello! I am your AI English speaking coach. Let us practice together!', {
-                  accent: settings.accent,
-                  rate: settings.rate,
-                })
-              }
+              onClick={() => speakBilingualSample(settings.accent, settings.rate)}
               className="inline-flex items-center gap-1 rounded-xl border border-indigo-200 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 px-3 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 transition cursor-pointer"
             >
               <Volume2 className="h-3.5 w-3.5" />
-              សាកសំឡេង
+              សាកសំឡេងខ្មែរ+អង់គ្លេស
             </button>
           </div>
         </div>

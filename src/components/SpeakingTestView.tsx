@@ -23,8 +23,8 @@ import {
   isSpeechRecognitionSupported,
   ListeningController,
   playSoundEffect,
-  speakCorrectionSequence,
   speakText,
+  speakVoiceCoaching,
   startListening,
   stopSpeaking,
 } from '../utils/speech';
@@ -136,7 +136,10 @@ export const SpeakingTestView: React.FC<SpeakingTestViewProps> = ({
       setSessionPassed((n) => n + 1);
       playSoundEffect('success', settings.soundEffects);
       if (settings.autoSpeakAI) {
-        speakText(result.feedbackEn, {
+        speakVoiceCoaching({
+          isCorrect: true,
+          focusWords: [],
+          targetSentenceEn: currentItem.en,
           accent: settings.accent,
           rate: settings.rate,
           onStart: () => setIsSpeakingAI(true),
@@ -146,9 +149,15 @@ export const SpeakingTestView: React.FC<SpeakingTestViewProps> = ({
     } else {
       setRepeatCount((c) => c + 1);
       playSoundEffect('retry', settings.soundEffects);
-      // Automatically guide the learner: explain correction and speak the target slowly to repeat after AI
+      const focusWords = result.words
+        .filter((w) => w.status === 'wrong' || w.status === 'close' || w.status === 'missing')
+        .map((w) => w.expected);
+      // Bilingual Khmer + English coaching & slow corrected model
       if (settings.autoSpeakAI) {
-        speakCorrectionSequence(result.repeatPromptEn, currentItem.en, {
+        speakVoiceCoaching({
+          isCorrect: false,
+          focusWords,
+          targetSentenceEn: currentItem.en,
           accent: settings.accent,
           rate: settings.rate,
           onStart: () => setIsSpeakingAI(true),
@@ -544,7 +553,12 @@ export const SpeakingTestView: React.FC<SpeakingTestViewProps> = ({
                 <div className="flex flex-wrap gap-2">
                   <button
                     onClick={() =>
-                      speakCorrectionSequence(evaluation.repeatPromptEn, currentItem.en, {
+                      speakVoiceCoaching({
+                        isCorrect: false,
+                        focusWords: evaluation.words
+                          .filter((w) => w.status === 'wrong' || w.status === 'close' || w.status === 'missing')
+                          .map((w) => w.expected),
+                        targetSentenceEn: currentItem.en,
                         accent: settings.accent,
                         rate: settings.rate,
                         onStart: () => setIsSpeakingAI(true),
@@ -554,7 +568,7 @@ export const SpeakingTestView: React.FC<SpeakingTestViewProps> = ({
                     className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-600 transition cursor-pointer"
                   >
                     <Volume2 className="h-4 w-4" />
-                    AI អានកែតម្រូវម្តងទៀត
+                    AI ណែនាំខ្មែរ+អង់គ្លេសម្តងទៀត
                   </button>
                   <button
                     onClick={handleToggleMic}
