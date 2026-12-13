@@ -1,0 +1,9 @@
+{
+  "name": "SpeakKH AI - រៀនសន្ទនាអង់គ្លេស-ខ្មែរ",
+  "short_name": "SpeakKH AI",
+  "description": "អេបរៀនសន្ទនាភាសាអង់គ្លេស បកប្រែជាភាសាខ្មែរ ជាមួយសំឡេង AI និងតេស្តនិយាយ",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#4338ca"
+}

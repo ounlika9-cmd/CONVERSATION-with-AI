@@ -1,0 +1,78 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-khmer: 'Kantumruy Pro', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-latin: 'Plus Jakarta Sans', 'Kantumruy Pro', system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    font-family: var(--font-khmer);
+    line-height: 1.65;
+  }
+
+  .font-en {
+    font-family: var(--font-latin);
+  }
+}
+
+/* Custom audio wave animation */
+@keyframes soundWave {
+  0%, 100% {
+    transform: scaleY(0.3);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-wave {
+  animation: soundWave 0.9s ease-in-out infinite;
+}
+
+.animate-wave-delay-1 {
+  animation: soundWave 0.9s ease-in-out 0.15s infinite;
+}
+
+.animate-wave-delay-2 {
+  animation: soundWave 0.9s ease-in-out 0.3s infinite;
+}
+
+.animate-wave-delay-3 {
+  animation: soundWave 0.9s ease-in-out 0.45s infinite;
+}
+
+@keyframes micPulseRing {
+  0% {
+    transform: scale(1);
+    opacity: 0.6;
+  }
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
+.animate-mic-ring {
+  animation: micPulseRing 1.5s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.6);
+}
